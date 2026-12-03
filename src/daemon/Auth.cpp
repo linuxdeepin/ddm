@@ -18,6 +18,7 @@
 #include <QDataStream>
 #include <QDebug>
 #include <QProcess>
+#include <QTimer>
 
 namespace DDM {
 
@@ -76,6 +77,8 @@ namespace DDM {
         QProcess *helper { nullptr };
         // Buffer for streaming replies from the helper.
         QByteArray recvBuffer;
+        DASessionClient *da { nullptr };
+        bool busy { false };
     };
 
     Auth::Auth(QObject *parent, QString user)
@@ -84,6 +87,12 @@ namespace DDM {
         , d(new AuthPrivate(this)) {}
 
     Auth::~Auth() {
+        if (type == Display::Treeland) {
+            // DASessionClient cancels unfinished attempts and detaches running sessions.
+            delete d->da;
+            d->da = nullptr;
+            return;
+        }
         if (sessionOpened) {
             if (sessionPid > 0)
                 kill(sessionPid, SIGTERM);
@@ -220,6 +229,10 @@ namespace DDM {
     }
 
     bool Auth::authenticate(const QByteArray &secret) {
+        if (type == Display::Treeland) {
+            qWarning() << "[Auth] Treeland requires asynchronous DA authentication";
+            return false;
+        }
         Q_ASSERT(!user.isEmpty());
 
         qInfo() << "[Auth] Starting...";
@@ -260,6 +273,10 @@ namespace DDM {
     QString Auth::openSession(const QString &command,
                               QProcessEnvironment env,
                               const QByteArray &cookie) {
+        if (type == Display::Treeland) {
+            qWarning() << "[Auth] Treeland requires asynchronous DA session start";
+            return {};
+        }
         Q_ASSERT(authenticated);
 
         // Everything the helper needs to run the session comes from the
@@ -269,10 +286,6 @@ namespace DDM {
         QString sessionCommand;
         QString sessionLogFile;
         switch (type) {
-        case Display::Treeland:
-            sessionCommand = mainConfig()->singleSessionCommand();
-            sessionLogFile = mainConfig()->waylandSessionLogFile();
-            break;
         case Display::X11:
             sessionCommand = mainConfig()->x11SessionCommand();
             sessionLogFile = mainConfig()->x11SessionLogFile();
@@ -356,6 +369,8 @@ namespace DDM {
     }
 
     bool Auth::closeSession() {
+        if (type == Display::Treeland)
+            return d->da && d->da->stop();
         if (!sessionOpened) {
             qWarning() << "[Auth] closeSession: Session was not opened.";
             return true;
@@ -376,6 +391,132 @@ namespace DDM {
         qInfo() << "[Auth] Session closed.";
         return true;
     }
+    DASessionClient *Auth::ensureDAClient()
+    {
+        if (d->da)
+            return d->da;
+        d->da = new DASessionClient(this);
+        connect(d->da, &DASessionClient::authenticationFinished, this, [this](bool success) {
+            sessionId = d->da->sessionId();
+            authenticated = success;
+            Q_EMIT authenticationFinished(success);
+        });
+        connect(d->da, &DASessionClient::sessionStarted, this, [this] {
+            const auto info = d->da->info();
+            xdgSessionId = info.logindSessionId;
+            sessionPid = info.pid;
+            sessionOpened = true;
+            Q_EMIT sessionStarted();
+        });
+        connect(d->da, &DASessionClient::sessionStartFailed, this, [this] {
+            authenticated = false;
+            Q_EMIT sessionStartFailed();
+        });
+        connect(d->da, &DASessionClient::sessionFinished, this, [this] {
+            sessionOpened = false;
+            authenticated = false;
+            Q_EMIT sessionFinished();
+        });
+        connect(d->da, &DASessionClient::informationMessage, this, &Auth::informationMessage);
+        return d->da;
+    }
+
+    bool Auth::isBusy() const
+    {
+        return d->busy || (d->da && d->da->isBusy());
+    }
+
+    void Auth::authenticateAsync(const QByteArray &secret)
+    {
+        if (isBusy() || authenticated || sessionOpened || d->da)
+            return;
+        if (type == Display::Treeland) {
+            ensureDAClient()->authenticate(user, pamService == QLatin1String("ddm-autologin")
+                                          ? QStringLiteral("autologin") : QStringLiteral("login"),
+                                          seat, tty > 0 ? static_cast<quint32>(tty) : 0, secret);
+            return;
+        }
+        d->busy = true;
+        QTimer::singleShot(0, this, [this, secret] {
+            const bool success = authenticate(secret);
+            d->busy = false;
+            Q_EMIT authenticationFinished(success);
+        });
+    }
+
+    void Auth::openSessionAsync(const QString &command, QProcessEnvironment env, const QByteArray &cookie)
+    {
+        if (isBusy() || !authenticated || sessionOpened)
+            return;
+        if (type != Display::Treeland) {
+            d->busy = true;
+            QTimer::singleShot(0, this, [this, command, env, cookie] {
+                const bool success = !openSession(command, env, cookie).isEmpty();
+                d->busy = false;
+                if (success)
+                    Q_EMIT sessionStarted();
+                else
+                    Q_EMIT sessionStartFailed();
+            });
+            return;
+        }
+        if (!d->da)
+            return;
+        if (!daemonApp->seatdControl()->requestSwitchVt(tty)) {
+            d->da->cancel();
+            authenticated = false;
+            Q_EMIT sessionStartFailed();
+            return;
+        }
+        QStringList argv;
+        const QString wrapper = mainConfig()->singleSessionCommand();
+        if (wrapper.isEmpty()) {
+            argv = QProcess::splitCommand(command);
+        } else {
+            argv = QProcess::splitCommand(wrapper);
+            argv.append(command);
+        }
+        DAEnvironment environment;
+        for (const auto &key : env.keys()) {
+            if (!DASessionClient::reservedEnvironmentKey(key))
+                environment.insert(key, env.value(key));
+        }
+        QStringList namespaces;
+        const auto configured = mainConfig()->namespaces();
+        namespaces.reserve(configured.size());
+        for (const QVariant &path : configured)
+            namespaces.append(path.toString());
+        d->da->start(argv, environment, namespaces, mainConfig()->waylandSessionLogFile());
+    }
+
+    QList<ManagedSessionInfo> Auth::managedSessions(const QString &seat)
+    {
+        return DASessionClient::managedSessions(seat);
+    }
+
+    bool Auth::adoptManagedSession(const ManagedSessionInfo &info)
+    {
+        if (isBusy() || authenticated || sessionOpened || d->da)
+            return false;
+        if (!ensureDAClient()->adopt(info))
+            return false;
+        type = Display::Treeland;
+        seat = info.seat;
+        user = info.user;
+        tty = static_cast<int>(info.vt);
+        sessionId = d->da->sessionId();
+        xdgSessionId = info.logindSessionId;
+        sessionPid = info.pid;
+        authenticated = true;
+        sessionOpened = true;
+        return true;
+    }
+
+    QString Auth::managedSessionPath() const
+    {
+        return d->da ? d->da->objectPath() : QString();
+    }
+
 } // namespace DDM
 
 #include "Auth.moc"

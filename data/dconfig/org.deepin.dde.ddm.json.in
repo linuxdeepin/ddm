@@ -168,13 +168,13 @@
             "visibility": "private"
         },
         "singleSessionCommand": {
-            "value": "@WAYLAND_SESSION_COMMAND@",
-            "serial": 0,
+            "value": "",
+            "serial": 1,
             "flags": [],
             "name": "Single Session Command",
             "name[zh_CN]": "单例会话命令",
-            "description": "Path to a script to execute when starting the Treeland user session.",
-            "description[zh_CN]": "启动 Treeland 用户会话时执行的脚本路径。",
+            "description": "Optional additional user-session wrapper after DA prepares the login environment. Empty starts the desktop command directly.",
+            "description[zh_CN]": "DA 准备登录环境后执行的可选用户会话包装程序。留空时直接启动桌面命令。",
             "permissions": "readwrite",
             "visibility": "private"
         },

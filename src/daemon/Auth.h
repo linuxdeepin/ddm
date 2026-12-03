@@ -5,6 +5,7 @@
 #define DDM_AUTH_H
 
 #include "Display.h"
+#include "DASessionClient.h"
 
 #include <QObject>
 #include <QProcess>
@@ -43,6 +44,9 @@ namespace DDM {
         /** X Display identifier (e.g. :0), if presents */
         QString display{};
 
+        /** Seat bound to the DA login object. */
+        QString seat{};
+
         /** Virtual terminal number (e.g. 7 for tty7) */
         int tty{ 0 };
 
@@ -52,7 +56,16 @@ namespace DDM {
         /** PID of the session process started by session helper. Positive values are valid */
         qint64 sessionPid{ 0 };
 
+        bool isBusy() const;
+        static QList<ManagedSessionInfo> managedSessions(const QString &seat);
+        bool adoptManagedSession(const ManagedSessionInfo &info);
+        QString managedSessionPath() const;
+
     public Q_SLOTS:
+        void authenticateAsync(const QByteArray &secret);
+        void openSessionAsync(const QString &command, QProcessEnvironment env,
+                              const QByteArray &cookie = QByteArray());
+
         /**
          * Sets up the environment and starts the authentication.
          *
@@ -81,12 +94,19 @@ namespace DDM {
         bool closeSession();
 
     Q_SIGNALS:
+        void authenticationFinished(bool success);
+        void sessionStarted();
+        void sessionStartFailed();
+        void informationMessage(const QString &message);
+
         /**
          * Emitted when the session process ends.
          */
         void sessionFinished();
 
     private:
+        DASessionClient *ensureDAClient();
+
         /** Ensure the session helper is spawned and connected. */
         bool ensureHelper();
 

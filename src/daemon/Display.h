@@ -26,6 +26,8 @@
 #include <QObject>
 #include <QPointer>
 #include <QDir>
+#include <QHash>
+#include <QSet>
 
 #include "Session.h"
 
@@ -123,22 +125,25 @@ namespace DDM {
         void loginFailed(QLocalSocket *socket, const QString &user);
 
     private:
-        /**
-         * Start a user session that has already been authenticated.
-         * Handles VT allocation, display server startup and logind
-         * registration. On failure the auth is removed and deleted.
-         *
-         * @param auth Authenticated Auth object
-         * @param session Session to start
-         * @return true on success, false on failure
-         */
+        /** Validate the desktop and reserve its seat/VT before authentication. */
+        bool prepareUserSession(Auth *auth, const Session &session);
+
+        /** Schedule authentication and launch; success is reported only after Start. */
+        bool beginLogin(QLocalSocket *socket, Auth *auth, const Session &session,
+                        const QByteArray &secret);
+
+        /** Prepare the authenticated desktop environment and schedule its launch. */
         bool startUserSession(Auth *auth, const Session &session);
 
-        /**
-         * Start automatic login for the configured user using the
-         * "ddm-autologin" PAM service. No-op if autologin is disabled.
-         */
-        bool startAutologin();
+        /** Schedule the configured automatic login on the first greeter connection. */
+        bool startAutologin(QLocalSocket *socket);
+
+        void failLogin(Auth *auth, QLocalSocket *socket);
+        void removeAuth(Auth *auth);
+        void registerSession(Auth *auth, bool activate);
+        void cancelUnlock(Auth *target);
+        void detachManagedAuth(Auth *auth);
+        void reconcileManagedSessions();
 
         /**
          * Remember the user and optionally the session of a successful
@@ -160,6 +165,14 @@ namespace DDM {
 
         /** Socket server for communication with Treeland */
         SocketServer *m_socketServer { nullptr };
+
+        /** Pending attempts stay distinct from successfully registered sessions. */
+        QSet<Auth *> m_pendingLogins;
+        QSet<Auth *> m_startingAuths;
+        QSet<Auth *> m_registeredAuths;
+        QHash<Auth *, int> m_groupVts;
+        QHash<Auth *, Auth *> m_unlocks;
+        bool m_stopping{ false };
     };
 }
 

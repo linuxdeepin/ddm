@@ -43,6 +43,7 @@
 #include <QFile>
 #include <QLocalSocket>
 #include <QScopeGuard>
+#include <QThread>
 
 #include <pwd.h>
 #include <qstringliteral.h>
@@ -178,6 +179,8 @@ namespace DDM {
     bool Display::start() {
         if (m_started)
             return true;
+        if (m_stopping)
+            return false;
 
         if (!daemonApp->seatdControl()->requestSwitchVt(terminalId)) {
             qCritical() << "Failed to switch to greeter VT" << terminalId;
@@ -199,45 +202,76 @@ namespace DDM {
 
         // set flags
         m_started = true;
+        reconcileManagedSessions();
 
         return true;
     }
 
+    namespace {
+        struct DetachedManagedSession {
+            QPointer<Auth> auth;
+            int vt{ 0 };
+            QMetaObject::Connection started;
+            QMetaObject::Connection failed;
+            QMetaObject::Connection finished;
+        };
+
+        // Display shutdown detaches DA, but DDM still observes terminal
+        // signals and owns the grouped VT until another Display takes over.
+        QHash<QString, DetachedManagedSession> detachedManagedSessions;
+    }
+
     void Display::stop() {
-        // check flag
-        if (!m_started)
+        if (m_stopping)
             return;
-
-        for (auto *auth : std::as_const(auths)) {
-            disconnect(auth, &Auth::sessionFinished, nullptr, nullptr);
-            delete auth;
-        }
-        auths.clear();
-
-        // stop socket server
-        m_socketServer->stop();
-
-        if (m_x11Server)
-            m_x11Server->stop();
-
-        // stop display server
-        m_treeland->stop();
-
-        // reset flag
+        const bool wasStarted = m_started;
+        m_stopping = true;
         m_started = false;
+        const QPointer<Display> display(this);
 
-        // emit signal
-        emit stopped();
+        while (!m_unlocks.isEmpty())
+            cancelUnlock(m_unlocks.constBegin().key());
+        while (!auths.isEmpty()) {
+            Auth *auth = auths.constLast();
+            if (auth->type == Treeland
+                && (auth->sessionOpened || m_startingAuths.contains(auth))) {
+                detachManagedAuth(auth);
+            } else {
+                removeAuth(auth);
+            }
+            if (!display)
+                return;
+        }
+
+        if (wasStarted) {
+            m_socketServer->stop();
+            if (!display)
+                return;
+            if (m_x11Server)
+                m_x11Server->stop();
+            if (!display)
+                return;
+            m_treeland->stop();
+            if (!display)
+                return;
+        }
+        m_stopping = false;
+        if (wasStarted)
+            emit stopped();
     }
 
     void Display::connected(QLocalSocket *socket) {
-        // send logged in users (for possible crash recovery)
-        SocketWriter writer(socket);
+        const QPointer<Display> display(this);
+        const QPointer<QLocalSocket> connection(socket);
+        reconcileManagedSessions();
+        if (!display || !connection || socket->state() != QLocalSocket::ConnectedState)
+            return;
         bool hasActiveUser = false;
         for (Auth *auth : std::as_const(auths)) {
-            if (auth->sessionOpened) {
+            if (auth->sessionOpened && m_registeredAuths.contains(auth)) {
                 hasActiveUser = true;
-                writer << quint32(DaemonMessages::UserLoggedIn) << auth->user << auth->xdgSessionId;
+                SocketWriter(socket) << quint32(DaemonMessages::UserLoggedIn)
+                                     << auth->user << auth->xdgSessionId;
             }
         }
 
@@ -245,12 +279,14 @@ namespace DDM {
         if (!m_connectedOnce) {
             m_connectedOnce = true;
             if (!hasActiveUser && !mainConfig()->autologinUser().isEmpty()) {
-                if (startAutologin())
+                if (startAutologin(socket))
                     return;
             }
+            if (!display || !connection || socket->state() != QLocalSocket::ConnectedState)
+                return;
         }
 
-        writer << quint32(DaemonMessages::ShowGreeter);
+        SocketWriter(socket) << quint32(DaemonMessages::ShowGreeter);
     }
 
     void Display::recordLastLogin(const QString &user, const Session *session) {
@@ -270,101 +306,288 @@ namespace DDM {
 
         qInfo() << "Start login for user" << user;
 
-        // Get Auth object
-        Auth *auth = nullptr;
-        for (auto *item : std::as_const(auths)) {
-            if (item->user == user) {
-                auth = item;
-                break;
+        if (!m_started || m_stopping || !socket
+            || socket->state() != QLocalSocket::ConnectedState)
+            return;
+
+        for (Auth *auth : std::as_const(auths)) {
+            if (auth->user != user)
+                continue;
+            if (auth->type == Treeland && m_registeredAuths.contains(auth)
+                && auth->sessionOpened && !auth->xdgSessionId.isEmpty()) {
+                // The lock screen reuses Login for an already running session.
+                // Verify the credential and unlock instead of starting a second login.
+                unlock(socket, user, password);
+                return;
+            }
+            if (m_pendingLogins.contains(auth) || auth->isBusy()
+                || auth->authenticated || auth->sessionOpened) {
+                qWarning() << "Login already pending or active for user" << user;
+                emit loginFailed(socket, user);
+                return;
             }
         }
 
-        if (!auth)
-            auth = new Auth(this, user);
-
-        if (auth->authenticated) {
-            qWarning() << "Existing authentication ongoing, aborting";
-            return;
-        }
-        const bool insertedAuth = !auths.contains(auth);
-        if (insertedAuth)
-            auths << auth;
-
-        // Run password check
-        if (!auth->authenticate(password.toLocal8Bit())) {
-            if (insertedAuth) {
-                auths.removeAll(auth);
-                delete auth;
-            }
-            Q_EMIT loginFailed(socket, user);
-            return;
-        }
-
-        DaemonApp::instance()->displayManager()->setLastActivatedUser(user);
-
-        if (!startUserSession(auth, session)) {
-            Q_EMIT loginFailed(socket, user);
-            return;
-        }
-
-        recordLastLogin(user, &session);
+        beginLogin(socket, new Auth(this, user), session, password.toLocal8Bit());
     }
 
-    bool Display::startUserSession(Auth *auth, const Session &session) {
-        // sanity check
-        if (!session.isValid()) {
-            qCritical() << "Invalid session" << session.fileName();
-            auths.removeAll(auth);
-            delete auth;
-            return false;
-        }
-        if (session.xdgSessionType().isEmpty()) {
-            qCritical() << "Failed to find XDG session type for session" << session.fileName();
-            auths.removeAll(auth);
-            delete auth;
-            return false;
-        }
-        if (session.exec().isEmpty()) {
-            qCritical() << "Failed to find command for session" << session.fileName();
-            auths.removeAll(auth);
-            delete auth;
+    bool Display::prepareUserSession(Auth *auth, const Session &session) {
+        if (!session.isValid() || session.xdgSessionType().isEmpty() || session.exec().isEmpty()) {
+            qCritical() << "Invalid desktop session" << session.fileName();
             return false;
         }
 
-        const QString sessionId = QStringLiteral("Session%1").arg(daemonApp->newSessionId());
-        auth->sessionId = sessionId;
-
-        // Special preparation for each display server type
-        //
-        // TODO: Let Treeland drop DRM master when inactive, so that X
-        // server and other Wayland compositor can co-exist with
-        // greeter (the Treeland)
-        QByteArray cookie;
+        auth->seat = name;
+        auth->sessionId = QStringLiteral("Session%1").arg(daemonApp->newSessionId());
         if (session.isSingleMode()) {
             auth->type = Treeland;
             const int ownerPid = daemonApp->treelandConnector()->mainPid();
-            auth->tty = daemonApp->seatdControl()->createGroupVt(ownerPid, auth->user, sessionId);
-            if (auth->tty <= 0) {
-                qCritical() << "Failed to allocate grouped VT for Treeland user session";
-                auths.removeAll(auth);
-                delete auth;
-                return false;
-            }
-        } else if (session.xdgSessionType() == QLatin1String("x11")) {
-            auth->type = X11;
-            auth->tty = fetchAvailableUserVt();
+            auth->tty = daemonApp->seatdControl()->createGroupVt(ownerPid, auth->user, auth->sessionId);
+            if (auth->tty > 0)
+                m_groupVts.insert(auth, auth->tty);
         } else {
-            auth->type = Wayland;
+            auth->type = session.xdgSessionType() == QLatin1String("x11") ? X11 : Wayland;
             auth->tty = fetchAvailableUserVt();
         }
-
         if (auth->tty <= 0) {
             qCritical() << "Failed to allocate VT for user session";
-            auths.removeAll(auth);
-            delete auth;
+            return false;
+        }
+        return true;
+    }
+
+    bool Display::beginLogin(QLocalSocket *socket, Auth *auth, const Session &session,
+                             const QByteArray &secret) {
+        const QPointer<Display> display(this);
+        const QPointer<Auth> attempt(auth);
+        const QPointer<QLocalSocket> connection(socket);
+        const QSharedPointer<const Session> loginSession = QSharedPointer<const Session>::create(session);
+        auths.append(auth);
+        m_pendingLogins.insert(auth);
+        if (!prepareUserSession(auth, session)) {
+            failLogin(auth, socket);
             return false;
         }
 
+        connect(auth, &Auth::informationMessage, this, [connection](const QString &message) {
+            if (connection && connection->state() == QLocalSocket::ConnectedState)
+                SocketWriter(connection.data()) << quint32(DaemonMessages::InformationMessage) << message;
+        });
+        connect(auth, &Auth::authenticationFinished, this,
+                [this, display, attempt, connection, loginSession](bool success) {
+            if (!attempt || !m_pendingLogins.contains(attempt.data()))
+                return;
+            if (!success || !connection || connection->state() != QLocalSocket::ConnectedState) {
+                failLogin(attempt.data(), connection.data());
+                return;
+            }
+            const bool scheduled = startUserSession(attempt.data(), *loginSession);
+            if (display && attempt && !scheduled)
+                failLogin(attempt.data(), connection.data());
+        });
+        connect(auth, &Auth::sessionStartFailed, this, [this, attempt, connection]() {
+            if (attempt && m_pendingLogins.contains(attempt.data()))
+                failLogin(attempt.data(), connection.data());
+        });
+        connect(auth, &Auth::sessionStarted, this, [this, display, attempt, connection, loginSession]() {
+            if (!attempt || !m_pendingLogins.remove(attempt.data()))
+                return;
+            m_startingAuths.remove(attempt.data());
+            if (attempt->type == Treeland
+                && (!connection || connection->state() != QLocalSocket::ConnectedState)) {
+                // Cancel cannot stop an accepted Start. An abandoned pending
+                // login must Stop explicitly, retaining its VT until Finished.
+                attempt->closeSession();
+                return;
+            }
+            registerSession(attempt.data(), true);
+            if (display && attempt && m_registeredAuths.contains(attempt.data()))
+                recordLastLogin(attempt->user, loginSession.data());
+        });
+        connect(auth, &Auth::sessionFinished, this, [this, attempt, connection]() {
+            if (!attempt || !auths.contains(attempt.data()))
+                return;
+            if (m_pendingLogins.contains(attempt.data()))
+                failLogin(attempt.data(), connection.data());
+            else
+                removeAuth(attempt.data());
+        });
+        const auto socketLost = [display, attempt]() {
+            if (display && attempt && display->m_pendingLogins.contains(attempt.data())
+                && (attempt->type == Treeland || !attempt->authenticated)
+                && !display->m_startingAuths.contains(attempt.data())
+                && !attempt->sessionOpened)
+                display->removeAuth(attempt.data());
+        };
+        connect(socket, &QLocalSocket::disconnected, auth, socketLost);
+        connect(socket, &QObject::destroyed, auth, socketLost);
+        auth->authenticateAsync(secret);
+        // The asynchronous contract reports authentication/start failure via
+        // callbacks; scheduling is enough to keep connected() out of greeter.
+        return true;
+    }
+
+    void Display::failLogin(Auth *auth, QLocalSocket *socket) {
+        const QString user = auth->user;
+        const QPointer<Display> display(this);
+        const QPointer<QLocalSocket> connection(socket);
+        removeAuth(auth);
+        if (!display || !connection || connection->state() != QLocalSocket::ConnectedState)
+            return;
+        SocketWriter(connection.data()) << quint32(DaemonMessages::ShowGreeter);
+        emit loginFailed(connection.data(), user);
+    }
+
+    void Display::cancelUnlock(Auth *target) {
+        Auth *verification = m_unlocks.take(target);
+        if (!verification)
+            return;
+        disconnect(verification, nullptr, this, nullptr);
+        verification->deleteLater();
+    }
+
+    void Display::detachManagedAuth(Auth *auth) {
+        const QString path = auth->managedSessionPath();
+        const QString seat = auth->seat;
+        const QString sessionId = auth->sessionId;
+        const bool registered = m_registeredAuths.remove(auth);
+        auths.removeAll(auth);
+        m_pendingLogins.remove(auth);
+        m_startingAuths.remove(auth);
+        cancelUnlock(auth);
+        disconnect(auth, nullptr, this, nullptr);
+        auth->setParent(daemonApp);
+        const QPointer<Auth> attempt(auth);
+        DetachedManagedSession detached;
+        detached.auth = auth;
+        detached.vt = m_groupVts.take(auth);
+        const auto finished = [path, attempt]() {
+            auto entry = detachedManagedSessions.find(path);
+            if (entry == detachedManagedSessions.end() || entry->auth != attempt)
+                return;
+            const int vt = entry->vt;
+            detachedManagedSessions.erase(entry);
+            if (vt > 0)
+                daemonApp->seatdControl()->destroyGroupVt(vt);
+            if (attempt)
+                attempt->deleteLater();
+        };
+        detached.failed = connect(auth, &Auth::sessionStartFailed, auth, finished);
+        detached.finished = connect(auth, &Auth::sessionFinished, auth, finished);
+        detached.started = connect(auth, &Auth::sessionStarted, auth, [seat]() {
+            // A Start accepted during display shutdown can be recovered by a
+            // restarted display without another login or grouped-VT request.
+            for (Display *current : std::as_const(daemonApp->seatManager()->displays)) {
+                if (current->name != seat)
+                    continue;
+                const QPointer<Display> display(current);
+                QMetaObject::invokeMethod(current, [display]() {
+                    if (display && display->m_started)
+                        display->reconcileManagedSessions();
+                }, Qt::QueuedConnection);
+            }
+        });
+        detachedManagedSessions.insert(path, detached);
+        if (registered)
+            daemonApp->displayManager()->RemoveSession(sessionId);
+    }
+
+    void Display::removeAuth(Auth *auth) {
+        if (!auths.removeOne(auth))
+            return;
+        const QString sessionId = auth->sessionId;
+        const bool registered = m_registeredAuths.remove(auth);
+        m_pendingLogins.remove(auth);
+        m_startingAuths.remove(auth);
+        cancelUnlock(auth);
+        disconnect(auth, nullptr, this, nullptr);
+        const int vt = m_groupVts.take(auth);
+        if (vt > 0)
+            daemonApp->seatdControl()->destroyGroupVt(vt);
+        auth->deleteLater();
+        if (registered)
+            daemonApp->displayManager()->RemoveSession(sessionId);
+    }
+
+    void Display::registerSession(Auth *auth, bool activate) {
+        if (m_registeredAuths.contains(auth))
+            return;
+        const QPointer<Display> display(this);
+        const QPointer<Auth> session(auth);
+        m_registeredAuths.insert(auth);
+        auto *manager = daemonApp->displayManager();
+        manager->AddSession(auth->sessionId, name, auth->user, auth->tty);
+        if (!display || !session || !m_registeredAuths.contains(session.data()))
+            return;
+        manager->setLastSession(auth->sessionId);
+        if (!display || !session || !m_registeredAuths.contains(session.data()))
+            return;
+        manager->setLastActivatedUser(auth->user);
+        if (!display || !session || !m_registeredAuths.contains(session.data()))
+            return;
+        if (activate && auth->type == Treeland)
+            activateSession(auth->user, auth->xdgSessionId);
+    }
+
+    void Display::reconcileManagedSessions() {
+        if (m_stopping || !m_started)
+            return;
+        const QPointer<Display> display(this);
+        const auto sessions = Auth::managedSessions(name);
+        if (!display || !m_started)
+            return;
+        for (const ManagedSessionInfo &info : sessions) {
+            bool duplicate = false;
+            for (Auth *auth : std::as_const(auths)) {
+                if (auth->managedSessionPath() == info.objectPath
+                    || auth->xdgSessionId == info.logindSessionId || auth->tty == int(info.vt)
+                    || (auth->user == info.user && !auth->sessionOpened)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate)
+                continue;
+            Auth *auth = nullptr;
+            auto detached = detachedManagedSessions.find(info.objectPath);
+            if (detached != detachedManagedSessions.end() && detached->auth) {
+                // Let the pending Start completion populate the existing Auth
+                // first; its queued recovery callback will revisit this seat.
+                if (!detached->auth->sessionOpened)
+                    continue;
+                auth = detached->auth.data();
+                disconnect(detached->started);
+                disconnect(detached->failed);
+                disconnect(detached->finished);
+                m_groupVts.insert(auth, detached->vt);
+                detachedManagedSessions.erase(detached);
+                auth->setParent(this);
+            } else {
+                if (detached != detachedManagedSessions.end())
+                    detachedManagedSessions.erase(detached);
+                auth = new Auth(this, info.user);
+                if (!auth->adoptManagedSession(info)) {
+                    delete auth;
+                    continue;
+                }
+                m_groupVts.insert(auth, auth->tty);
+            }
+            auths.append(auth);
+            const QPointer<Auth> adopted(auth);
+            connect(auth, &Auth::sessionFinished, this, [this, adopted]() {
+                if (adopted)
+                    removeAuth(adopted.data());
+            });
+            registerSession(auth, false);
+            if (!display || !m_started)
+                return;
+        }
+    }
+
+    bool Display::startUserSession(Auth *auth, const Session &session) {
+        QByteArray cookie;
+        const QPointer<Display> display(this);
+        const QPointer<Auth> attempt(auth);
         qInfo() << "Authentication succeeded for user" << auth->user << ", opening session"
                 << session.fileName() << ", command:" << session.exec() << ", VT:" << auth->tty;
 
@@ -372,7 +595,7 @@ namespace DDM {
         QProcessEnvironment env;
         env.insert(session.additionalEnv());
 
-        env.insert(QStringLiteral("XDG_SESSION_PATH"), daemonApp->displayManager()->sessionPath(sessionId));
+        env.insert(QStringLiteral("XDG_SESSION_PATH"), daemonApp->displayManager()->sessionPath(auth->sessionId));
 
         env.insert(QStringLiteral("PATH"), mainConfig()->usersDefaultPath());
         env.insert(QStringLiteral("DESKTOP_SESSION"), session.desktopSession());
@@ -397,12 +620,13 @@ namespace DDM {
             qInfo() << "Starting X11 display server";
             m_x11Server = new XorgDisplayServer(this);
             connect(m_x11Server, &XorgDisplayServer::stopped, this, &Display::stop);
-            if (!m_x11Server->start(auth->tty)) {
+            const bool started = m_x11Server->start(auth->tty);
+            if (!display || !attempt || !m_pendingLogins.contains(attempt.data()))
+                return true;
+            if (!started) {
                 qCritical() << "Failed to start X11 display server";
                 delete m_x11Server;
                 m_x11Server = nullptr;
-                auths.removeAll(auth);
-                delete auth;
                 return false;
             }
             m_x11Server->setupDisplay();
@@ -416,36 +640,17 @@ namespace DDM {
             QThread::msleep(500); // give some time to treeland to stop properly
         }
 
-        // Open Logind session & Exec the desktop process
-        const QString xdgSessionId = auth->openSession(session.exec(), env, cookie);
-
-        if (xdgSessionId.isEmpty()) {
-            qCritical() << "Failed to open logind session for user" << auth->user;
-            if (auth->type == Treeland)
-                daemonApp->seatdControl()->destroyGroupVt(auth->tty);
-            auths.removeAll(auth);
-            delete auth;
-            return false;
-        }
-
-        connect(auth, &Auth::sessionFinished, this, [this, auth]() {
-            qWarning() << "Session for user" << auth->user << "finished";
-            auths.removeAll(auth);
-            daemonApp->displayManager()->RemoveSession(auth->sessionId);
-            if (auth->type == Treeland)
-                daemonApp->seatdControl()->destroyGroupVt(auth->tty);
-            delete auth;
-        });
-        daemonApp->displayManager()->AddSession(sessionId, name, auth->user, auth->tty);
-        daemonApp->displayManager()->setLastSession(sessionId);
-
+        // Treeland uses DA; helper-backed displays use the same completion
+        // signals without changing their display-server preparation.
+        if (!display || !attempt || !m_pendingLogins.contains(attempt.data()))
+            return true;
         if (auth->type == Treeland)
-            activateSession(auth->user, auth->xdgSessionId);
-        qInfo() << "Successfully logged in user" << auth->user;
+            m_startingAuths.insert(auth);
+        auth->openSessionAsync(session.exec(), env, cookie);
         return true;
     }
 
-    bool Display::startAutologin() {
+    bool Display::startAutologin(QLocalSocket *socket) {
         const QString user = mainConfig()->autologinUser();
         if (user.isEmpty())
             return false;
@@ -481,31 +686,26 @@ namespace DDM {
             return false;
         }
 
-        // Create Auth with the dedicated autologin PAM service
+        for (Auth *auth : std::as_const(auths)) {
+            if (auth->user == user
+                && (m_pendingLogins.contains(auth) || auth->isBusy()
+                    || auth->authenticated || auth->sessionOpened))
+                return true;
+        }
+
         Auth *auth = new Auth(this, user);
         auth->pamService = QStringLiteral("ddm-autologin");
-        auths << auth;
-
-        if (!auth->authenticate(QByteArray())) {
-            qWarning() << "Autologin authentication failed for user" << user;
-            auths.removeAll(auth);
-            delete auth;
-            return false;
-        }
-
-        DaemonApp::instance()->displayManager()->setLastActivatedUser(user);
-
-        if (!startUserSession(auth, session)) {
-            qWarning() << "Failed to start automatic login session for user" << user;
-            return false;
-        }
-
-        recordLastLogin(user, &session);
-        return true;
+        return beginLogin(socket, auth, session, QByteArray());
     }
 
     void Display::logout([[maybe_unused]] QLocalSocket *socket, const QString &id) {
         qDebug() << "Logout requested for session id" << id;
+        for (Auth *auth : std::as_const(auths)) {
+            if (auth->xdgSessionId == id && auth->type == Treeland) {
+                auth->closeSession();
+                return;
+            }
+        }
         // Do not kill the session leader process before
         // TerminateSession! Logind will only kill the session's
         // cgroup (session_stop_scope) when the session is not in
@@ -534,37 +734,75 @@ namespace DDM {
             return;
         }
 
-        qInfo() << "Start identify user" << user;
-
-        // Only run password check
-        //
-        // No user process execution, so the auth can be thrown away
-        // immediately after use
-        Auth auth(this, user);
-        if (!auth.authenticate(password.toLocal8Bit())) {
-            Q_EMIT loginFailed(socket, user);
+        if (!m_started || m_stopping || !socket
+            || socket->state() != QLocalSocket::ConnectedState)
             return;
-        }
 
-        DaemonApp::instance()->displayManager()->setLastActivatedUser(user);
-        recordLastLogin(user);
-
-        // Find the auth that started the session, which contains full informations
-        for (auto *auth : std::as_const(auths)) {
-            if (auth->user == user && !auth->xdgSessionId.isEmpty()) {
-                OrgFreedesktopLogin1ManagerInterface manager(Logind::serviceName(),
-                                                             Logind::managerPath(),
-                                                             QDBusConnection::systemBus());
-                manager.UnlockSession(auth->xdgSessionId);
-                if (auth->type == Treeland)
-                    activateSession(user, auth->xdgSessionId);
-                else if (!daemonApp->seatdControl()->requestSwitchVt(auth->tty))
-                    qWarning() << "Failed to switch to session VT" << auth->tty << "for user" << user;
-                qInfo() << "Successfully identified user" << user;
-                return;
+        Auth *target = nullptr;
+        for (Auth *auth : std::as_const(auths)) {
+            if (auth->user == user && m_registeredAuths.contains(auth)
+                && auth->sessionOpened && !auth->xdgSessionId.isEmpty()) {
+                target = auth;
+                break;
             }
         }
-        qWarning() << "No active session found for user" << user;
-        Q_EMIT loginFailed(socket, user);
+        if (!target) {
+            qWarning() << "No active session found for user" << user;
+            emit loginFailed(socket, user);
+            return;
+        }
+        if (m_unlocks.contains(target))
+            return;
+
+        Auth *verification = new Auth(this, user);
+        verification->type = target->type;
+        verification->seat = target->seat;
+        verification->tty = target->tty;
+        m_unlocks.insert(target, verification);
+        const QPointer<Display> display(this);
+        const QPointer<Auth> session(target);
+        const QPointer<Auth> attempt(verification);
+        const QPointer<QLocalSocket> connection(socket);
+        connect(verification, &Auth::informationMessage, this, [connection](const QString &message) {
+            if (connection && connection->state() == QLocalSocket::ConnectedState)
+                SocketWriter(connection.data()) << quint32(DaemonMessages::InformationMessage) << message;
+        });
+        connect(verification, &Auth::authenticationFinished, this,
+                [this, display, session, attempt, connection, user](bool success) {
+            if (!session || !attempt || m_unlocks.value(session.data()) != attempt.data())
+                return;
+            cancelUnlock(session.data());
+            if (!connection || connection->state() != QLocalSocket::ConnectedState)
+                return;
+            if (!success || !auths.contains(session.data()) || !session->sessionOpened) {
+                emit loginFailed(connection.data(), user);
+                return;
+            }
+            OrgFreedesktopLogin1ManagerInterface manager(Logind::serviceName(),
+                                                         Logind::managerPath(),
+                                                         QDBusConnection::systemBus());
+            manager.UnlockSession(session->xdgSessionId);
+            if (session->type == Treeland)
+                activateSession(user, session->xdgSessionId);
+            else if (!daemonApp->seatdControl()->requestSwitchVt(session->tty))
+                qWarning() << "Failed to switch to session VT" << session->tty << "for user" << user;
+            if (!display || !session || !auths.contains(session.data()))
+                return;
+            daemonApp->displayManager()->setLastActivatedUser(user);
+            if (display)
+                recordLastLogin(user);
+        });
+        const auto cancel = [display, session, attempt]() {
+            if (display && session && attempt
+                && display->m_unlocks.value(session.data()) == attempt.data())
+                display->cancelUnlock(session.data());
+        };
+        connect(socket, &QLocalSocket::disconnected, verification, cancel);
+        connect(socket, &QObject::destroyed, verification, cancel);
+        connect(target, &QObject::destroyed, verification, [display, target]() {
+            if (display)
+                display->cancelUnlock(target);
+        });
+        verification->authenticateAsync(password.toLocal8Bit());
     }
 }
