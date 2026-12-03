@@ -29,6 +29,7 @@ dtk_add_config_to_cpp(DDM_CONFIG_HEADER
 
 set(DAEMON_SOURCES
     Auth.cpp
+    DASessionClient.cpp
     Configuration.cpp
     DaemonApp.cpp
     DdeSeatdControl.cpp
