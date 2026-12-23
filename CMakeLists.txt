@@ -4,6 +4,8 @@ project(DDM
     VERSION 0.5.0
     LANGUAGES CXX C)
 
+include(CTest)
+
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_AUTOMOC ON)
@@ -171,6 +173,9 @@ endif()
 add_subdirectory(data)
 add_subdirectory(services)
 add_subdirectory(src)
+if (BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
 
 # Display feature summary
 feature_summary(WHAT ALL FATAL_ON_MISSING_REQUIRED_PACKAGES)
