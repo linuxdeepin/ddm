@@ -90,8 +90,7 @@ namespace DDM {
         m_treelandConnector = new TreelandConnector(this);
         connect(m_seatdControl, &DdeSeatdControl::vtChanged,
                 m_seatManager, &SeatManager::handleVtChanged);
-        if (!m_seatdControl->connectEventSocket())
-            qWarning() << "Failed to connect dde-seatd event socket during startup";
+        m_seatdControl->connectEventSocket();
 
         m_configurations = new Configurations(this);
         connect(m_configurations,

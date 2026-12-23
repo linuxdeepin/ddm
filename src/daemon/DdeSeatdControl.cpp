@@ -18,9 +18,11 @@
 
 namespace DDM {
 
-static constexpr auto controlSocketPath = "/run/dde-seatd-control.sock";
+static constexpr auto defaultControlSocketPath = "/run/dde-seatd-control.sock";
 static constexpr uint16_t maxControlPayloadSize = 4096;
 static constexpr size_t maxControlStringLength = 64;
+static constexpr int initialReconnectDelayMs = 200;
+static constexpr int maxReconnectDelayMs = 2000;
 
 enum ControlOpcode : uint16_t {
     ControlCreateGroupVt = 1,
@@ -74,20 +76,21 @@ struct ControlErrorMessage {
     int32_t error;
 };
 
-static int connectUnixSocket(const char *path) {
+static int connectUnixSocket(const QString &path) {
+    const QByteArray bytes = path.toLocal8Bit();
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd == -1)
         return -1;
 
     sockaddr_un addr {};
     addr.sun_family = AF_UNIX;
-    const size_t pathLength = strlen(path);
+    const size_t pathLength = static_cast<size_t>(bytes.size());
     if (pathLength >= sizeof(addr.sun_path)) {
         close(fd);
         errno = ENAMETOOLONG;
         return -1;
     }
-    memcpy(addr.sun_path, path, pathLength + 1);
+    memcpy(addr.sun_path, bytes.constData(), pathLength + 1);
     const auto size = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + pathLength + 1);
     if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), size) == -1) {
         close(fd);
@@ -150,7 +153,7 @@ static bool waitForReadable(int fd, int timeoutMs) {
     }
     if (pollResult < 0)
         return false;
-    if ((pollFd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 || (pollFd.revents & POLLIN) == 0) {
+    if ((pollFd.revents & POLLIN) == 0) {
         errno = ECONNRESET;
         return false;
     }
@@ -209,44 +212,97 @@ static void copyFixedString(char (&target)[N], const QString &source, const char
 }
 
 DdeSeatdControl::DdeSeatdControl(QObject *parent)
-    : QObject(parent) {
+    : DdeSeatdControl(QString::fromLatin1(defaultControlSocketPath), parent) {}
+
+DdeSeatdControl::DdeSeatdControl(const QString &controlSocketPath, QObject *parent)
+    : QObject(parent)
+    , m_controlSocketPath(controlSocketPath) {
+    m_reconnectDelayMs = initialReconnectDelayMs;
+    m_reconnectTimer.setSingleShot(true);
+    connect(&m_reconnectTimer, &QTimer::timeout, this, &DdeSeatdControl::reconnectEventSocket);
 }
 
 DdeSeatdControl::~DdeSeatdControl() {
-    disconnectEventSocket();
+    m_shuttingDown = true;
+    m_reconnectTimer.stop();
+    closeEventSocket();
 }
 
-bool DdeSeatdControl::connectEventSocket() {
-    if (m_eventSocket && m_eventSocket->state() == QLocalSocket::ConnectedState)
-        return true;
+void DdeSeatdControl::connectEventSocket() {
+    if (m_shuttingDown)
+        return;
 
-    disconnectEventSocket();
+    if (m_eventSocket && m_eventSocket->state() == QLocalSocket::ConnectedState) {
+        m_reconnectTimer.stop();
+        m_reconnectDelayMs = initialReconnectDelayMs;
+        return;
+    }
 
-    m_eventSocket = new QLocalSocket(this);
+    if (m_connectingSocket)
+        return;
+
+    closeEventSocket();
+    m_reconnectTimer.stop();
+
+    auto *socket = new QLocalSocket(this);
+    m_connectingSocket = socket;
+    connect(socket, &QLocalSocket::connected,
+            this, &DdeSeatdControl::handleConnectingSocketConnected);
+    connect(socket, &QLocalSocket::errorOccurred,
+            this, &DdeSeatdControl::handleConnectingSocketError);
+    socket->connectToServer(m_controlSocketPath);
+}
+
+void DdeSeatdControl::handleConnectingSocketConnected() {
+    auto *socket = qobject_cast<QLocalSocket *>(sender());
+    if (!socket || socket != m_connectingSocket)
+        return;
+
+    m_connectingSocket = nullptr;
+    m_eventSocket = socket;
+    disconnect(socket, &QLocalSocket::errorOccurred,
+               this, &DdeSeatdControl::handleConnectingSocketError);
     connect(m_eventSocket, &QLocalSocket::readyRead, this, &DdeSeatdControl::handleEventSocket);
     connect(m_eventSocket, &QLocalSocket::disconnected, this, &DdeSeatdControl::disconnectEventSocket);
     connect(m_eventSocket, &QLocalSocket::errorOccurred, this, &DdeSeatdControl::handleEventSocketError);
-
-    m_eventSocket->connectToServer(QString::fromLatin1(controlSocketPath));
-    if (!m_eventSocket->waitForConnected(3000)) {
-        qWarning() << "Failed to connect dde-seatd control event socket"
-                   << controlSocketPath << ":" << m_eventSocket->errorString();
-        disconnectEventSocket();
-        return false;
-    }
-
-    m_activeVt = queryActiveVt();
-    if (m_activeVt <= 0) {
-        qWarning("Failed to initialize cached active VT from dde-seatd: %s", strerror(errno));
-        disconnectEventSocket();
-        return false;
-    }
-
+    m_reconnectTimer.stop();
+    m_reconnectDelayMs = initialReconnectDelayMs;
     qDebug("Connected dde-seatd control event socket");
-    return true;
+}
+
+void DdeSeatdControl::handleConnectingSocketError(QLocalSocket::LocalSocketError error) {
+    auto *socket = qobject_cast<QLocalSocket *>(sender());
+    if (!socket || socket != m_connectingSocket)
+        return;
+
+    Q_UNUSED(error);
+    m_connectingSocket = nullptr;
+    qWarning() << "Failed to connect dde-seatd control event socket"
+               << m_controlSocketPath << ":" << socket->errorString();
+    socket->deleteLater();
+    scheduleEventSocketReconnect();
 }
 
 void DdeSeatdControl::disconnectEventSocket() {
+    closeEventSocket();
+    scheduleEventSocketReconnect();
+}
+
+void DdeSeatdControl::scheduleEventSocketReconnect() {
+    if (m_shuttingDown || m_reconnectTimer.isActive())
+        return;
+
+    m_reconnectTimer.start(m_reconnectDelayMs);
+    m_reconnectDelayMs = std::min(m_reconnectDelayMs * 2, maxReconnectDelayMs);
+}
+
+void DdeSeatdControl::reconnectEventSocket() {
+    if (m_shuttingDown)
+        return;
+    connectEventSocket();
+}
+
+void DdeSeatdControl::closeEventSocket() {
     if (m_eventSocket) {
         m_eventSocket->blockSignals(true);
         if (m_eventSocket->state() != QLocalSocket::UnconnectedState)
@@ -254,13 +310,20 @@ void DdeSeatdControl::disconnectEventSocket() {
         m_eventSocket->deleteLater();
         m_eventSocket = nullptr;
     }
+    if (m_connectingSocket) {
+        m_connectingSocket->blockSignals(true);
+        if (m_connectingSocket->state() != QLocalSocket::UnconnectedState)
+            m_connectingSocket->disconnectFromServer();
+        m_connectingSocket->deleteLater();
+        m_connectingSocket = nullptr;
+    }
     m_eventBuffer.clear();
     m_activeVt = -1;
     m_pendingVt = -1;
 }
 
 int DdeSeatdControl::queryActiveVt() {
-    const int fd = connectUnixSocket(controlSocketPath);
+    const int fd = connectUnixSocket(m_controlSocketPath);
     if (fd == -1)
         return -1;
 
@@ -286,7 +349,7 @@ int DdeSeatdControl::activeVt() {
 }
 
 int DdeSeatdControl::findAvailableVt() {
-    const int fd = connectUnixSocket(controlSocketPath);
+    const int fd = connectUnixSocket(m_controlSocketPath);
     if (fd == -1)
         return -1;
 
@@ -302,7 +365,7 @@ int DdeSeatdControl::findAvailableVt() {
 }
 
 bool DdeSeatdControl::requestSwitchVt(int vt) {
-    const int fd = connectUnixSocket(controlSocketPath);
+    const int fd = connectUnixSocket(m_controlSocketPath);
     if (fd == -1)
         return false;
 
@@ -327,7 +390,7 @@ int DdeSeatdControl::createGroupVt(int ownerPid, const QString &user, const QStr
         return -1;
     }
 
-    const int fd = connectUnixSocket(controlSocketPath);
+    const int fd = connectUnixSocket(m_controlSocketPath);
     if (fd == -1)
         return -1;
 
@@ -352,15 +415,12 @@ int DdeSeatdControl::createGroupVt(int ownerPid, const QString &user, const QStr
         return -1;
     }
 
-    if (!connectEventSocket()) {
-        destroyGroupVt(event.vt);
-        return -1;
-    }
+    connectEventSocket();
     return event.vt;
 }
 
 bool DdeSeatdControl::sendDestroyGroupVt(int vt) {
-    const int fd = connectUnixSocket(controlSocketPath);
+    const int fd = connectUnixSocket(m_controlSocketPath);
     if (fd == -1)
         return false;
 
