@@ -8,11 +8,16 @@
 #include "DaemonApp.h"
 #include "DdeSeatdControl.h"
 
+#include <cerrno>
+#include <cstring>
 #include <pwd.h>
 #include <signal.h>
 #include <unistd.h>
 
 #include <fcntl.h>
+extern "C" {
+#include <sys/pidfd.h>
+}
 #include <sys/socket.h>
 
 #include <QDataStream>
@@ -31,6 +36,41 @@ namespace DDM {
         constexpr quint32 kOpAuthResult = 3;
         constexpr quint32 kOpSessionResult = 4;
         constexpr quint32 kOpSessionFinished = 5;
+
+        QString processExecutable(qint64 pid)
+        {
+            if (pid <= 0)
+                return QStringLiteral("<invalid>");
+
+            const QByteArray procPath = QByteArrayLiteral("/proc/")
+                + QByteArray::number(pid);
+            char buffer[4096];
+            const QByteArray exePath = procPath + QByteArrayLiteral("/exe");
+            const ssize_t exeLen = ::readlink(exePath.constData(),
+                                              buffer,
+                                              sizeof(buffer) - 1);
+            if (exeLen > 0) {
+                buffer[exeLen] = '\0';
+                return QString::fromLocal8Bit(buffer, static_cast<int>(exeLen));
+            }
+
+            const QByteArray commPath = procPath + QByteArrayLiteral("/comm");
+            const int fd = ::open(commPath.constData(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                const ssize_t n = ::read(fd, buffer, sizeof(buffer) - 1);
+                ::close(fd);
+                if (n > 0) {
+                    ssize_t len = n;
+                    while (len > 0 && (buffer[len - 1] == '\n' || buffer[len - 1] == '\0'))
+                        --len;
+                    if (len > 0) {
+                        return QStringLiteral("comm:%1").arg(
+                            QString::fromLocal8Bit(buffer, static_cast<int>(len)));
+                    }
+                }
+            }
+            return QStringLiteral("<unavailable>");
+        }
 
         bool writeAll(int fd, const void *buf, size_t len)
         {
@@ -70,8 +110,19 @@ namespace DDM {
         {
         }
 
+        void resetSessionPidFd()
+        {
+            if (sessionPidFd >= 0) {
+                ::close(sessionPidFd);
+                sessionPidFd = -1;
+            }
+        }
+
         // socketpair for talking to the session helper.
         int socketFd { -1 };
+        // pidfd pinning the session process; opened as soon as the helper
+        // reports its PID so a later PID reuse cannot be signaled.
+        int sessionPidFd { -1 };
         // Helper process.
         QProcess *helper { nullptr };
         // Buffer for streaming replies from the helper.
@@ -85,8 +136,24 @@ namespace DDM {
 
     Auth::~Auth() {
         if (sessionOpened) {
-            if (sessionPid > 0)
-                kill(sessionPid, SIGTERM);
+            if (d->sessionPidFd >= 0) {
+                if (::pidfd_send_signal(d->sessionPidFd, SIGTERM, nullptr, 0) == -1
+                    && errno != ESRCH) {
+                    qCritical() << "[Auth] failed to terminate session process:"
+                                << strerror(errno);
+                }
+            } else if (sessionPid > 0) {
+                qCritical() << "[Auth] pidfd unavailable; killing session process;"
+                            << "pid" << sessionPid
+                            << "exe" << processExecutable(sessionPid)
+                            << "user" << user
+                            << "xdgSessionId" << xdgSessionId;
+                if (::kill(static_cast<pid_t>(sessionPid), SIGTERM) == -1
+                    && errno != ESRCH) {
+                    qCritical() << "[Auth] failed to terminate session process:"
+                                << strerror(errno);
+                }
+            }
             closeSession();
         }
         // closeSession() records logout while sessionOpened is still true,
@@ -101,6 +168,7 @@ namespace DDM {
             ::close(d->socketFd);
             d->socketFd = -1;
         }
+        d->resetSessionPidFd();
         qInfo() << "[Auth] Auth for user" << user << "ended.";
     }
 
@@ -350,6 +418,18 @@ namespace DDM {
 
         xdgSessionId = xdgId;
         sessionPid = pid;
+        d->resetSessionPidFd();
+        d->sessionPidFd = ::pidfd_open(static_cast<pid_t>(pid), 0);
+        if (d->sessionPidFd < 0) {
+            const int error = errno;
+            const bool processGone = (error == ESRCH);
+            if (processGone)
+                sessionPid = 0;
+            qWarning() << "[Auth] pidfd_open failed for session PID" << pid
+                       << ":" << strerror(error)
+                       << (processGone ? "; session process already exited"
+                                       : "; falling back to PID kill");
+        }
         sessionOpened = true;
 
         return xdgSessionId;
