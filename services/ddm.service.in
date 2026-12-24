@@ -3,6 +3,8 @@ Description=Deepin Display Manager
 Documentation=man:ddm(1)
 Conflicts=getty@tty${DDM_INITIAL_VT}.service
 After=systemd-user-sessions.service getty@tty${DDM_INITIAL_VT}.service plymouth-quit.service systemd-logind.service dde-seatd.service dde-dconfig-daemon.service
+# DDM must remain alive while Treeland exits so session teardown can complete.
+Before=treeland.service
 PartOf=graphical.target
 StartLimitIntervalSec=30
 StartLimitBurst=2
