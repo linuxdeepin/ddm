@@ -60,6 +60,7 @@ namespace DDM {
         };
 
     private:
+        void onTerminationSignal();
         void onReadyRead();
 
         void handleAuthenticate(QDataStream &in);

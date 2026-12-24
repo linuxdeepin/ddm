@@ -31,6 +31,9 @@ namespace DDM {
         constexpr quint32 kOpAuthResult = 3;
         constexpr quint32 kOpSessionResult = 4;
         constexpr quint32 kOpSessionFinished = 5;
+        constexpr int kHelperExitTimeoutMs = 5000;
+        constexpr int kHelperKillTimeoutMs = 1000;
+        constexpr int kHelperFallbackExitTimeoutMs = 3000;
 
         bool writeAll(int fd, const void *buf, size_t len)
         {
@@ -89,13 +92,14 @@ namespace DDM {
                 kill(sessionPid, SIGTERM);
             closeSession();
         }
-        // closeSession() records logout while sessionOpened is still true,
-        // but a session that was never opened (e.g. authenticate-only) needs
-        // no utmp logout. The helper is always terminated as a fallback here.
-        if (d->helper) {
+        // A session that was never opened (e.g. authenticate-only) needs no
+        // utmp logout. The helper is always terminated as a fallback here.
+        if (d->helper && d->helper->state() != QProcess::NotRunning) {
             d->helper->terminate();
-            if (!d->helper->waitForFinished(3000))
+            if (!d->helper->waitForFinished(kHelperFallbackExitTimeoutMs)) {
                 d->helper->kill();
+                d->helper->waitForFinished(kHelperKillTimeoutMs);
+            }
         }
         if (d->socketFd >= 0) {
             ::close(d->socketFd);
@@ -368,8 +372,11 @@ namespace DDM {
         // timeout fallback.
         if (d->helper && d->helper->state() != QProcess::NotRunning) {
             d->helper->terminate();
-            if (!d->helper->waitForFinished(5000))
+            if (!d->helper->waitForFinished(kHelperExitTimeoutMs)) {
+                qWarning() << "[Auth] helper did not exit in time, killing it";
                 d->helper->kill();
+                d->helper->waitForFinished(kHelperKillTimeoutMs);
+            }
         }
 
         sessionOpened = false;

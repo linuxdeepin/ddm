@@ -38,14 +38,17 @@ namespace DDM {
         void sigtermReceived();
 
     private slots:
+        void handleSighup();
         void handleSigint();
         void handleSigterm();
 
     private:
         static void initialize();
+        static void hupSignalHandler(int unused);
         static void intSignalHandler(int unused);
         static void termSignalHandler(int unused);
 
+        QSocketNotifier *snhup { nullptr };
         QSocketNotifier *snint { nullptr };
         QSocketNotifier *snterm { nullptr };
     };

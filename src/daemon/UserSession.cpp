@@ -148,17 +148,18 @@ namespace DDM {
 
     void UserSession::stop()
     {
-        if (state() != QProcess::NotRunning) {
-            terminate();
-            if (!waitForFinished(60000)) {
-                kill();
-                if (!waitForFinished(5000)) {
-                    qWarning() << "Could not fully finish the process" << program();
-                }
-            }
-        } else {
-            Q_EMIT finished(1, QProcess::NormalExit);
-        }
+        if (state() == QProcess::NotRunning)
+            return;
+
+        // Forced teardown only; normal logout exits on its own. Keep the grace
+        // short enough to fit Auth's 5s helper-exit budget.
+        terminate();
+        if (waitForFinished(2000))
+            return;
+
+        kill();
+        if (!waitForFinished(1000))
+            qWarning() << "Could not fully finish the process" << program();
     }
 
     void UserSession::childModifier() {
