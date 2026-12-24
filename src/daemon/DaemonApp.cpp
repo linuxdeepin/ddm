@@ -82,9 +82,9 @@ namespace DDM {
         // create signal handler
         m_signalHandler = new SignalHandler(this);
 
-        // quit when SIGINT, SIGTERM received
         connect(m_signalHandler, &SignalHandler::sigintReceived, this, &DaemonApp::quit);
         connect(m_signalHandler, &SignalHandler::sigtermReceived, this, &DaemonApp::quit);
+        connect(m_signalHandler, &SignalHandler::sighupReceived, this, &DaemonApp::quit);
 
         m_seatdControl = new DdeSeatdControl(this);
         m_treelandConnector = new TreelandConnector(this);

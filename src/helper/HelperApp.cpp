@@ -73,13 +73,15 @@ namespace DDM {
         auto *notifier = new QSocketNotifier(m_socketFd, QSocketNotifier::Read, this);
         connect(notifier, &QSocketNotifier::activated, this, &HelperApp::onReadyRead);
 
-        // SIGTERM (sent by Auth::closeSession()/terminate()) must exit the
+        // SIGTERM (sent by Auth::closeSession()/terminate()) and SIGHUP
+        // (delivered while the session scope is torn down) must exit the
         // event loop gracefully so ~HelperApp() runs the PAM teardown, rather
         // than the default action of killing the process immediately.
         auto *signalHandler = new SignalHandler(this);
-        connect(signalHandler, &SignalHandler::sigtermReceived, this, [] {
-            QCoreApplication::instance()->exit(0);
-        });
+        connect(signalHandler, &SignalHandler::sigtermReceived,
+                this, &HelperApp::onTerminationSignal);
+        connect(signalHandler, &SignalHandler::sighupReceived,
+                this, &HelperApp::onTerminationSignal);
 
         qInfo() << "[Helper] started, socket fd" << m_socketFd;
     }
@@ -88,9 +90,12 @@ namespace DDM {
     {
         // Stop the desktop process, then run PAM teardown (pam_close_session /
         // PAM_DELETE_CRED / pam_end). This is the single cleanup path shared by
-        // every exit route: normal session end, SIGTERM from the daemon, or a
-        // failed openSession.
+        // every exit route: normal session end, SIGHUP/SIGTERM from the
+        // session teardown, or a failed openSession.
         if (m_session) {
+            // Do not let the session process's finished signal re-enter
+            // onSessionFinished() while the helper is being destroyed.
+            disconnect(m_session, nullptr, this, nullptr);
             m_session->stop();
             m_session->deleteLater();
         }
@@ -98,6 +103,11 @@ namespace DDM {
 
         // Write the logout record (utmp/wtmp), mirroring SDDM's ~HelperApp().
         utmpLogout();
+    }
+
+    void HelperApp::onTerminationSignal()
+    {
+        QCoreApplication::instance()->exit(0);
     }
 
     void HelperApp::sendMsg(quint32 op, const QByteArray &payload)
