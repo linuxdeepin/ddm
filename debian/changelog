@@ -1,3 +1,12 @@
+ddm (0.5.1) unstable; urgency=medium
+
+  * fix(ddm): stop after Treeland during shutdown
+  * fix(ddm): signal session process through pidfd
+  * fix(ddm): connect dde-seatd control socket asynchronously
+  * fix(ddm): clean up helper shutdown and signal handling
+
+ -- rewine <luhongxu@deepin.org>  Wed, 30 Dec 2026 10:49:46 +0800
+
 ddm (0.5.0) unstable; urgency=medium
 
   * fix: restore sessions before showing the greeter

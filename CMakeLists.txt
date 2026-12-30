@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25.0)
 
 project(DDM
-    VERSION 0.5.0
+    VERSION 0.5.1
     LANGUAGES CXX C)
 
 include(CTest)
